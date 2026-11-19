@@ -1,0 +1,43 @@
+{
+  "schemaVersion": "1.0.0",
+  "name": "quant-pim",
+  "wave": "W1",
+  "role": "Independent QuantCalendar (CalDAV/Booking) + QuantContacts (CardDAV + Truecaller-Killer Live AI Call Screener & Spam Caller-ID Graph)",
+  "domains": [
+    "calendar.quantrinity.in",
+    "contacts.quantrinity.in"
+  ],
+  "ports": {
+    "calendarApi": 4220,
+    "contactsApi": 4221,
+    "callScreener": 4222
+  },
+  "databases": [
+    "quant_calendar",
+    "quant_contacts"
+  ],
+  "natsPrefix": "quant.pim",
+  "mcpEndpoint": "/mcp",
+  "upstreams": [
+    {
+      "repo": "emersion/go-webdav",
+      "license": "MIT",
+      "pattern": "pinned-crate"
+    },
+    {
+      "repo": "livekit/sip",
+      "license": "Apache-2.0",
+      "pattern": "sidecar"
+    },
+    {
+      "repo": "livekit/agents",
+      "license": "Apache-2.0",
+      "pattern": "sidecar"
+    },
+    {
+      "repo": "pipecat-ai/pipecat",
+      "license": "BSD-2-Clause",
+      "pattern": "pinned-crate"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+name: quant-pim CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  quant-ci:
+    uses: quantrinitylab/quant-platform/.github/workflows/reusable-quant-ci.yml@main
+    with:
+      repo_name: quant-pim

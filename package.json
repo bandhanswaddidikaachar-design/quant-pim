@@ -1,0 +1,22 @@
+{
+  "name": "@quant-os/quant-pim",
+  "version": "0.1.0",
+  "description": "QuantCalendar (RFC 5545 CalDAV/Free-Busy/LiveKit) + QuantContacts (CardDAV vCard 4.0 + Truecaller-Killer Live AI Call Screener)",
+  "private": true,
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "start": "node dist/src/server.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3",
+    "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

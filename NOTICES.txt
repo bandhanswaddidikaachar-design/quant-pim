@@ -1,0 +1,9 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION — quant-pim
+================================================================
+This repository adheres strictly to QuantOS Permissive License Policy.
+All upstream open-source copyrights and licenses are preserved below:
+
+- emersion/go-webdav (MIT) [integration: pinned-crate]
+- livekit/sip (Apache-2.0) [integration: sidecar]
+- livekit/agents (Apache-2.0) [integration: sidecar]
+- pipecat-ai/pipecat (BSD-2-Clause) [integration: pinned-crate]
