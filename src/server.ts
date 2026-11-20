@@ -26,6 +26,7 @@ import {
   type VCardPhone,
   type VCardStructuredName,
 } from '../contacts/src/vcard-codec.js';
+import { renderQuantPimHtml } from './quant-pim-ui.js';
 
 export interface StoredContact extends VCardContact {
   id: string;
@@ -229,12 +230,25 @@ export function createQuantPimServer(deps: QuantPimServerDeps = {}): QuantPimSer
   const calendar = deps.calendar ?? new QuantCalendarEngine();
   const contacts = new Map<string, StoredContact>();
 
+  const pimUiHtml = renderQuantPimHtml();
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
     const pathname = parsedUrl.pathname;
 
     try {
+      // GET / — Flagship Luxury Obsidian QuantContacts (AI Call Screener) + QuantCalendar UI
+      if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '')) {
+        if (method === 'HEAD') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-powered-by': 'QuantPIM/3.0' });
+          res.end();
+          return;
+        }
+        sendText(res, 200, 'text/html; charset=utf-8', pimUiHtml);
+        return;
+      }
+
       // GET /health
       if (method === 'GET' && pathname === '/health') {
         sendJson(res, 200, {
@@ -388,6 +402,14 @@ export function createQuantPimServer(deps: QuantPimServerDeps = {}): QuantPimSer
         return;
       }
 
+      // GET /v1/calls
+      if (method === 'GET' && pathname === '/v1/calls') {
+        const ownerUserId = parsedUrl.searchParams.get('ownerUserId') ?? undefined;
+        const calls = callScreener.listCallSessions(ownerUserId);
+        sendJson(res, 200, { calls, total: calls.length });
+        return;
+      }
+
       // POST /v1/calls/incoming
       if (method === 'POST' && pathname === '/v1/calls/incoming') {
         const body = await readJsonBody<IncomingCallRequest>(req);
@@ -427,6 +449,14 @@ export function createQuantPimServer(deps: QuantPimServerDeps = {}): QuantPimSer
         const callId = decodeURIComponent(takeoverMatch[1] ?? '');
         const result = callScreener.takeOverCall(callId);
         sendJson(res, 200, result);
+        return;
+      }
+
+      // GET /v1/calendar/events
+      if (method === 'GET' && pathname === '/v1/calendar/events') {
+        const ownerUserId = parsedUrl.searchParams.get('ownerUserId') ?? undefined;
+        const events = calendar.listEvents(ownerUserId);
+        sendJson(res, 200, { events, total: events.length });
         return;
       }
 

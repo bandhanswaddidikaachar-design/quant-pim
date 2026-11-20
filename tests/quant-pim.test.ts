@@ -555,5 +555,24 @@ describe('QuantPIM Live HTTP Server Integration', () => {
     expect(mcp.service).toBe('quant-pim');
     expect(mcp.tools.some((t) => t.name === 'quant_pim_takeover_screened_call')).toBe(true);
     expect(mcp.tools.some((t) => t.category === 'destructive' && t.approvalRequired)).toBe(true);
+
+    // 7. GET / Flagship Obsidian AI Call Screener UI + GET /v1/calls + GET /v1/calendar/events
+    const uiRes = await fetch(`${url}/`);
+    expect(uiRes.status).toBe(200);
+    expect(uiRes.headers.get('content-type')).toContain('text/html');
+    const uiHtml = await uiRes.text();
+    expect(uiHtml).toContain('data-app="quant-pim"');
+    expect(uiHtml).toContain('Take Over Call');
+    expect(uiHtml).not.toMatch(/truecaller/i);
+
+    const callsRes = await fetch(`${url}/v1/calls?ownerUserId=usr-http`);
+    expect(callsRes.status).toBe(200);
+    const callsJson = (await callsRes.json()) as { total: number };
+    expect(callsJson.total).toBeGreaterThanOrEqual(1);
+
+    const eventsRes = await fetch(`${url}/v1/calendar/events?ownerUserId=usr-http`);
+    expect(eventsRes.status).toBe(200);
+    const eventsJson = (await eventsRes.json()) as { total: number };
+    expect(eventsJson.total).toBeGreaterThanOrEqual(1);
   });
 });
