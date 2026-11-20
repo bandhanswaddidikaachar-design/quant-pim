@@ -176,7 +176,7 @@ export function renderQuantPimHtml(): string {
 </head>
 <body data-app="quant-pim">
   <header class="topbar">
-    <a class="brand" href="http://127.0.0.1:3004">
+    <a class="brand" href="/">
       <div class="brand-mark">Q</div>
       <span class="brand-name">QuantContacts &amp; Calendar</span>
     </a>
@@ -302,8 +302,7 @@ export function renderQuantPimHtml(): string {
 
   <script>
     (function () {
-      const pathPrefix = window.location.pathname.startsWith('/pillars/pim') ? '/pillars/pim' : '';
-      const api = (p) => pathPrefix + p;
+      const api = (p) => p;
       const esc = (v) => String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
       const ownerId = () => document.getElementById('owner-input').value.trim() || 'founder-1';
 
