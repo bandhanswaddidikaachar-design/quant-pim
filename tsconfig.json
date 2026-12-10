@@ -17,6 +17,13 @@
     "declaration": true,
     "sourceMap": true
   },
-  "include": ["src/**/*.ts", "contacts/src/**/*.ts", "calendar/src/**/*.ts", "tests/**/*.ts"],
+  "include": [
+    "src/**/*.ts",
+    "contacts/src/**/*.ts",
+    "calendar/src/**/*.ts",
+    "services/pim-core/src/**/*.ts",
+    "packages/pim-sdk/src/**/*.ts",
+    "tests/**/*.ts"
+  ],
   "exclude": ["node_modules", "dist"]
 }

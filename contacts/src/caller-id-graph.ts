@@ -1,11 +1,17 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import type { PimSqliteStore } from '../../services/pim-core/src/sqlite-store.js';
 
 export type CallerRiskVerdict =
   | 'TRUSTED_CONTACT'
+  | 'USER_ALLOWED'
   | 'VERIFIED_BUSINESS'
   | 'UNKNOWN'
   | 'SUSPECT_SPAM'
-  | 'CONFIRMED_SCAM';
+  | 'CONFIRMED_SCAM'
+  | 'USER_BLOCKED';
+
+export type RecommendedCallAction = 'allow' | 'screen' | 'block';
+export type PhoneRuleType = 'BLOCK' | 'ALLOW';
 
 export type SpamReportCategory =
   | 'SCAM'
@@ -34,6 +40,17 @@ export interface VerifiedBusinessEntry {
   registeredAt: string;
 }
 
+export interface UserPhoneRule {
+  ownerUserId: string;
+  phoneHash: string;
+  e164Phone: string;
+  ruleType: PhoneRuleType;
+  label?: string;
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SpamReportInput {
   phone: string;
   reporterUserId: string;
@@ -57,7 +74,10 @@ export interface SpamReportRecord {
 export interface CallerIdLookupResult {
   normalizedPhone: string;
   phoneHash: string;
+  hashAlgorithm: 'sha256-salted' | 'sha256-peppered';
   verdict: CallerRiskVerdict;
+  recommendedAction: RecommendedCallAction;
+  userRule?: PhoneRuleType;
   spamScore: number; // 0..100
   scamConfidence: number; // 0..1
   reportCount: number;
@@ -109,13 +129,11 @@ export function normalizeE164(rawPhone: string, defaultCountryCode?: string): st
   if (cleaned.toLowerCase().startsWith('tel:')) {
     cleaned = cleaned.slice(4);
   }
-  // Remove extensions like ";ext=123"
   const semiIdx = cleaned.indexOf(';');
   if (semiIdx !== -1) {
     cleaned = cleaned.slice(0, semiIdx);
   }
 
-  // Keep only leading '+' and digits
   cleaned = cleaned.replace(/[\s().-]/g, '');
 
   if (cleaned.startsWith('00')) {
@@ -127,7 +145,6 @@ export function normalizeE164(rawPhone: string, defaultCountryCode?: string): st
       const cc = defaultCountryCode.startsWith('+')
         ? defaultCountryCode.replace(/[^\d+]/g, '')
         : `+${defaultCountryCode.replace(/\D/g, '')}`;
-      // Strip a single leading trunk '0' (common in India/UK/EU national dialing)
       const subscriber = cleaned.startsWith('0') ? cleaned.slice(1) : cleaned;
       cleaned = `${cc}${subscriber}`;
     } else {
@@ -151,46 +168,198 @@ export function normalizeE164(rawPhone: string, defaultCountryCode?: string): st
 }
 
 /**
- * Computes a deterministic privacy-safe SHA-256 lookup hash for an E.164 number.
- * Ensures raw caller numbers never need to be broadcast in crowdsourced ClickHouse queries.
+ * Computes a deterministic privacy-safe SHA-256 / HMAC-SHA256 salted lookup hash
+ * for an E.164 number so raw caller numbers never leak across crowdsourced spam queries.
  */
-export function hashPhoneNumber(e164Phone: string, pepper = 'quant-pim-caller-id-v1'): string {
+export function hashPhoneNumber(
+  e164Phone: string,
+  pepper = 'quant-pim-caller-id-v1',
+  salt?: string,
+): string {
   const normalized = normalizeE164(e164Phone);
+  if (salt && salt.trim().length > 0) {
+    return createHmac('sha256', salt).update(`${pepper}:${normalized}`).digest('hex');
+  }
   return createHash('sha256').update(`${pepper}:${normalized}`).digest('hex');
 }
 
 export interface CallerIdGraphOptions {
   hashPepper?: string;
+  hashSalt?: string;
   nowProvider?: () => Date;
+  store?: PimSqliteStore;
 }
 
 /**
  * Crowdsourced Spam/Scam Caller-ID Reputation Graph (ADR-004).
- * Combines privacy-safe SHA-256 phone hashing, per-user trusted/VIP contacts,
- * verified KYB/STIR-SHAKEN businesses, and anti-brigading weighted spam scoring.
+ * Combines privacy-safe salted SHA-256 phone hashing, per-user blocklist/allowlist,
+ * trusted/VIP contacts, verified KYB/STIR-SHAKEN businesses, anti-brigading
+ * weighted spam scoring, and durable node:sqlite WAL persistence.
  */
 export class CallerIdGraph {
   private readonly hashPepper: string;
+  private readonly hashSalt?: string;
   private readonly nowProvider: () => Date;
+  private readonly store?: PimSqliteStore;
   // ownerUserId -> (phoneHash -> TrustedContactEntry)
   private readonly trustedContacts = new Map<string, Map<string, TrustedContactEntry>>();
+  // ownerUserId -> (phoneHash -> UserPhoneRule)
+  private readonly userPhoneRules = new Map<string, Map<string, UserPhoneRule>>();
   // phoneHash -> VerifiedBusinessEntry
   private readonly verifiedBusinesses = new Map<string, VerifiedBusinessEntry>();
-  // phoneHash -> (reporterUserId -> latest SpamReportRecord) — deduplicated per reporter
+  // phoneHash -> (reporterUserId -> latest SpamReportRecord)
   private readonly reportsByPhoneHash = new Map<string, Map<string, SpamReportRecord>>();
 
   constructor(options: CallerIdGraphOptions = {}) {
     this.hashPepper = options.hashPepper ?? 'quant-pim-caller-id-v1';
+    this.hashSalt = options.hashSalt;
     this.nowProvider = options.nowProvider ?? (() => new Date());
+    this.store = options.store;
+
+    if (this.store) {
+      this.hydrateFromStore();
+    }
+  }
+
+  private hydrateFromStore(): void {
+    if (!this.store) return;
+
+    for (const tc of this.store.listTrustedContacts<TrustedContactEntry>()) {
+      let book = this.trustedContacts.get(tc.ownerUserId);
+      if (!book) {
+        book = new Map<string, TrustedContactEntry>();
+        this.trustedContacts.set(tc.ownerUserId, book);
+      }
+      book.set(tc.phoneHash, tc);
+    }
+
+    for (const biz of this.store.listVerifiedBusinesses<VerifiedBusinessEntry>()) {
+      this.verifiedBusinesses.set(biz.phoneHash, biz);
+    }
+
+    for (const rep of this.store.listAllSpamReports<SpamReportRecord>()) {
+      let byReporter = this.reportsByPhoneHash.get(rep.phoneHash);
+      if (!byReporter) {
+        byReporter = new Map<string, SpamReportRecord>();
+        this.reportsByPhoneHash.set(rep.phoneHash, byReporter);
+      }
+      byReporter.set(rep.reporterUserId, rep);
+    }
+  }
+
+  private getOrLoadUserRule(ownerUserId: string, phoneHash: string): UserPhoneRule | undefined {
+    const cached = this.userPhoneRules.get(ownerUserId)?.get(phoneHash);
+    if (cached) return cached;
+    if (this.store) {
+      const fromDb = this.store.getUserPhoneRule(ownerUserId, phoneHash);
+      if (fromDb) {
+        let rules = this.userPhoneRules.get(ownerUserId);
+        if (!rules) {
+          rules = new Map<string, UserPhoneRule>();
+          this.userPhoneRules.set(ownerUserId, rules);
+        }
+        rules.set(phoneHash, fromDb);
+        return fromDb;
+      }
+    }
+    return undefined;
   }
 
   public hashPhone(rawPhone: string, defaultCountryCode?: string): {
     normalizedPhone: string;
     phoneHash: string;
+    hashAlgorithm: 'sha256-salted' | 'sha256-peppered';
   } {
     const normalizedPhone = normalizeE164(rawPhone, defaultCountryCode);
-    const phoneHash = hashPhoneNumber(normalizedPhone, this.hashPepper);
-    return { normalizedPhone, phoneHash };
+    const phoneHash = hashPhoneNumber(normalizedPhone, this.hashPepper, this.hashSalt);
+    return {
+      normalizedPhone,
+      phoneHash,
+      hashAlgorithm: this.hashSalt ? 'sha256-salted' : 'sha256-peppered',
+    };
+  }
+
+  public blockNumber(input: {
+    ownerUserId: string;
+    phone: string;
+    reason?: string;
+    label?: string;
+    defaultCountryCode?: string;
+  }): UserPhoneRule {
+    return this.setPhoneRule({ ...input, ruleType: 'BLOCK' });
+  }
+
+  public allowNumber(input: {
+    ownerUserId: string;
+    phone: string;
+    label?: string;
+    reason?: string;
+    defaultCountryCode?: string;
+  }): UserPhoneRule {
+    return this.setPhoneRule({ ...input, ruleType: 'ALLOW' });
+  }
+
+  public setPhoneRule(input: {
+    ownerUserId: string;
+    phone: string;
+    ruleType: PhoneRuleType;
+    label?: string;
+    reason?: string;
+    defaultCountryCode?: string;
+  }): UserPhoneRule {
+    if (!input.ownerUserId?.trim()) {
+      throw new CallerIdError('INVALID_OWNER', 'ownerUserId is required', 400);
+    }
+    const { normalizedPhone, phoneHash } = this.hashPhone(input.phone, input.defaultCountryCode);
+    const now = this.nowProvider().toISOString();
+    const existing = this.getOrLoadUserRule(input.ownerUserId, phoneHash);
+
+    const rule: UserPhoneRule = {
+      ownerUserId: input.ownerUserId,
+      phoneHash,
+      e164Phone: normalizedPhone,
+      ruleType: input.ruleType,
+      label: input.label?.trim() || undefined,
+      reason: input.reason?.trim() || undefined,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    let map = this.userPhoneRules.get(input.ownerUserId);
+    if (!map) {
+      map = new Map<string, UserPhoneRule>();
+      this.userPhoneRules.set(input.ownerUserId, map);
+    }
+    map.set(phoneHash, rule);
+    this.store?.upsertUserPhoneRule(rule);
+    return structuredClone(rule);
+  }
+
+  public removePhoneRule(
+    ownerUserId: string,
+    phone: string,
+    defaultCountryCode?: string,
+  ): boolean {
+    if (!ownerUserId?.trim()) {
+      throw new CallerIdError('INVALID_OWNER', 'ownerUserId is required', 400);
+    }
+    const { phoneHash } = this.hashPhone(phone, defaultCountryCode);
+    const deletedMem = this.userPhoneRules.get(ownerUserId)?.delete(phoneHash) ?? false;
+    const deletedDb = this.store?.deleteUserPhoneRule(ownerUserId, phoneHash) ?? false;
+    return deletedMem || deletedDb;
+  }
+
+  public listPhoneRules(ownerUserId: string, ruleType?: PhoneRuleType): UserPhoneRule[] {
+    if (!ownerUserId?.trim()) {
+      throw new CallerIdError('INVALID_OWNER', 'ownerUserId is required', 400);
+    }
+    if (this.store) {
+      return this.store.listUserPhoneRules(ownerUserId, ruleType);
+    }
+    const map = this.userPhoneRules.get(ownerUserId);
+    if (!map) return [];
+    const list = Array.from(map.values()).filter((r) => !ruleType || r.ruleType === ruleType);
+    return structuredClone(list);
   }
 
   public registerTrustedContact(input: {
@@ -224,7 +393,20 @@ export class CallerIdGraph {
     };
 
     ownerBook.set(phoneHash, entry);
+    this.store?.upsertTrustedContact(entry, this.nowProvider().toISOString());
     return structuredClone(entry);
+  }
+
+  public unregisterTrustedContact(ownerUserId: string, contactId: string): void {
+    const ownerBook = this.trustedContacts.get(ownerUserId);
+    if (ownerBook) {
+      for (const [phoneHash, entry] of ownerBook.entries()) {
+        if (entry.contactId === contactId) {
+          ownerBook.delete(phoneHash);
+        }
+      }
+    }
+    this.store?.deleteTrustedContactsByContactId(ownerUserId, contactId);
   }
 
   public registerVerifiedBusiness(input: {
@@ -244,6 +426,7 @@ export class CallerIdGraph {
       registeredAt: this.nowProvider().toISOString(),
     };
     this.verifiedBusinesses.set(phoneHash, entry);
+    this.store?.upsertVerifiedBusiness(entry);
     return structuredClone(entry);
   }
 
@@ -273,10 +456,22 @@ export class CallerIdGraph {
       reportedAt: input.reportedAt ?? this.nowProvider().toISOString(),
     };
 
-    // Deduplicate per reporterUserId to prevent spam-bombing / brigading by a single account
+    // Deduplicate per reporterUserId to prevent spam-bombing / brigading
     reporters.set(input.reporterUserId, report);
+    this.store?.upsertSpamReport(report);
 
     const lookup = this.lookup(normalizedPhone);
+    this.store?.upsertReputationSnapshot({
+      phoneHash: lookup.phoneHash,
+      spamScore: lookup.spamScore,
+      scamConfidence: lookup.scamConfidence,
+      verdict: lookup.verdict,
+      reportCount: lookup.reportCount,
+      uniqueReporterCount: lookup.uniqueReporterCount,
+      topCategory: lookup.topCategory,
+      updatedAt: this.nowProvider().toISOString(),
+    });
+
     return { report: structuredClone(report), lookup };
   }
 
@@ -285,16 +480,59 @@ export class CallerIdGraph {
     ownerUserId?: string,
     defaultCountryCode?: string,
   ): CallerIdLookupResult {
-    const { normalizedPhone, phoneHash } = this.hashPhone(rawPhone, defaultCountryCode);
+    const { normalizedPhone, phoneHash, hashAlgorithm } = this.hashPhone(rawPhone, defaultCountryCode);
 
-    // 1. Personal trusted / VIP address book always takes precedence for this user
+    // 1. Personal blocklist / allowlist rules take absolute precedence for this user
     if (ownerUserId) {
+      const rule = this.getOrLoadUserRule(ownerUserId, phoneHash);
+      if (rule?.ruleType === 'BLOCK') {
+        return {
+          normalizedPhone,
+          phoneHash,
+          hashAlgorithm,
+          verdict: 'USER_BLOCKED',
+          recommendedAction: 'block',
+          userRule: 'BLOCK',
+          spamScore: 100,
+          scamConfidence: 1,
+          reportCount: 0,
+          uniqueReporterCount: 0,
+          displayName: rule.label,
+          isVip: false,
+          reason: rule.reason
+            ? `Blocked by user rule (${rule.reason})`
+            : 'Number is on user personal blocklist',
+        };
+      }
+      if (rule?.ruleType === 'ALLOW') {
+        return {
+          normalizedPhone,
+          phoneHash,
+          hashAlgorithm,
+          verdict: 'USER_ALLOWED',
+          recommendedAction: 'allow',
+          userRule: 'ALLOW',
+          spamScore: 0,
+          scamConfidence: 0,
+          reportCount: 0,
+          uniqueReporterCount: 0,
+          displayName: rule.label,
+          isVip: false,
+          reason: rule.label
+            ? `Allowlisted caller (${rule.label})`
+            : 'Number is on user personal allowlist',
+        };
+      }
+
+      // 2. Personal trusted / VIP address book
       const trusted = this.trustedContacts.get(ownerUserId)?.get(phoneHash);
       if (trusted) {
         return {
           normalizedPhone,
           phoneHash,
+          hashAlgorithm,
           verdict: 'TRUSTED_CONTACT',
+          recommendedAction: 'allow',
           spamScore: 0,
           scamConfidence: 0,
           reportCount: 0,
@@ -308,7 +546,7 @@ export class CallerIdGraph {
       }
     }
 
-    // 2. Evaluate community reputation reports using time-decayed weighted scoring
+    // 3. Community reputation reports using time-decayed weighted scoring
     const reporters = this.reportsByPhoneHash.get(phoneHash);
     const reportList = reporters ? Array.from(reporters.values()) : [];
     const nowMs = this.nowProvider().getTime();
@@ -320,7 +558,6 @@ export class CallerIdGraph {
 
     for (const report of reportList) {
       const ageDays = Math.max(0, (nowMs - Date.parse(report.reportedAt)) / 86_400_000);
-      // 90-day half-life decay so stale reassigned numbers recover cleanly
       const decay = Math.pow(0.5, ageDays / 90);
       const weight = CATEGORY_WEIGHTS[report.category] * report.reporterTrustScore * decay;
       rawWeightedScore += weight;
@@ -352,7 +589,6 @@ export class CallerIdGraph {
 
     const verifiedBusiness = this.verifiedBusinesses.get(phoneHash);
 
-    // 3. Risk verdict determination
     const isConfirmedScam =
       spamScore >= 75 || (severeScamReporters >= 2 && scamWeightedScore >= 65);
 
@@ -360,7 +596,9 @@ export class CallerIdGraph {
       return {
         normalizedPhone,
         phoneHash,
+        hashAlgorithm,
         verdict: 'CONFIRMED_SCAM',
+        recommendedAction: 'block',
         spamScore,
         scamConfidence,
         reportCount: reportList.length,
@@ -375,7 +613,9 @@ export class CallerIdGraph {
       return {
         normalizedPhone,
         phoneHash,
+        hashAlgorithm,
         verdict: 'SUSPECT_SPAM',
+        recommendedAction: 'screen',
         spamScore,
         scamConfidence,
         reportCount: reportList.length,
@@ -398,7 +638,9 @@ export class CallerIdGraph {
       return {
         normalizedPhone,
         phoneHash,
+        hashAlgorithm,
         verdict: 'VERIFIED_BUSINESS',
+        recommendedAction: 'allow',
         spamScore,
         scamConfidence,
         reportCount: reportList.length,
@@ -417,7 +659,9 @@ export class CallerIdGraph {
     return {
       normalizedPhone,
       phoneHash,
+      hashAlgorithm,
       verdict: 'UNKNOWN',
+      recommendedAction: 'screen',
       spamScore,
       scamConfidence,
       reportCount: reportList.length,

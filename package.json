@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "test": "vitest run",
+    "test:node": "tsc && node --test tests/pim-durable.node.test.mjs",
     "start": "node dist/src/server.js"
   },
   "devDependencies": {

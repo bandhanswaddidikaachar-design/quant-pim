@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PimSqliteStore } from '../../services/pim-core/src/sqlite-store.js';
 import {
   CallerIdGraph,
   normalizeE164,
@@ -8,11 +9,17 @@ import {
 export type CallSessionState =
   | 'RINGING'
   | 'AI_SCREENING'
+  | 'LIVE_TRANSCRIPT'
+  | 'USER_BARGE_IN'
+  | 'BLOCKED_SPAM'
+  | 'VOICEMAIL_SAVED'
   | 'USER_TAKEOVER'
   | 'AI_POLITE_DECLINE'
   | 'VOICEMAIL_SUMMARY'
   | 'AUTO_BLOCKED'
   | 'DIRECT_RING';
+
+export type ScreenerProtocolMode = 'v1' | 'v2';
 
 export type CallerIntent =
   | 'URGENT_PERSONAL'
@@ -29,6 +36,57 @@ export interface TranscriptTurn {
   timestamp: string;
   classifiedIntent?: CallerIntent;
   confidence?: number;
+}
+
+export interface LiveKitSipContract {
+  provider: 'livekit-sip';
+  license: 'Apache-2.0';
+  sipTrunkId: string;
+  sipCallId: string;
+  roomName: string;
+  participantIdentity: string;
+  audioCodec: 'opus' | 'pcmu' | 'pcma';
+  bargeInMode: 'mute_agent_unmute_user';
+  maxHandoffLatencyMs: number;
+}
+
+export interface PipecatPipelineContract {
+  provider: 'pipecat';
+  license: 'BSD-2-Clause';
+  pipelineId: string;
+  transport: 'livekit-webrtc';
+  sttEngine: 'quanti-crust-stt';
+  llmTier: 'crust';
+  llmEndpoint: string;
+  ttsEngine: 'quanti-voice-tts';
+  vadEnabled: boolean;
+  interruptionHandling: 'immediate-barge-in';
+  disclosureDelivered: boolean;
+  status: 'IDLE' | 'SCREENING' | 'HANDED_OFF_BARGE_IN' | 'TERMINATED';
+}
+
+export interface ScreenerConsentRecord {
+  ownerUserId: string;
+  explicitConsent: boolean;
+  disclosureAcknowledged: boolean;
+  recordingRetentionDays: number;
+  consentVersion: string;
+  consentedAt: string;
+  updatedAt: string;
+}
+
+export interface VoicemailRecord {
+  voicemailId: string;
+  callId: string;
+  ownerUserId: string;
+  fromPhone: string;
+  fromPhoneHash: string;
+  summary: string;
+  transcriptText: string;
+  durationSeconds: number;
+  audioObjectKey?: string;
+  expiresAt: string;
+  createdAt: string;
 }
 
 export interface LiveKitSipDirective {
@@ -66,13 +124,20 @@ export interface CallSession {
   fromPhoneHash: string;
   toPhone: string;
   roomName: string;
+  protocolMode: ScreenerProtocolMode;
   state: CallSessionState;
+  explicitConsent: boolean;
+  consentTimestamp?: string;
+  aiDisclosureText: string;
   callerId: CallerIdLookupResult;
   detectedIntent: CallerIntent;
   intentConfidence: number;
   inferredCallerName?: string;
   handoffSummary?: string;
   voicemailSummary?: string;
+  voicemail?: VoicemailRecord;
+  liveKitSipContract: LiveKitSipContract;
+  pipecatPipelineContract: PipecatPipelineContract;
   latestDirective: LiveKitSipDirective;
   transcript: TranscriptTurn[];
   stateHistory: StateTransitionRecord[];
@@ -87,6 +152,8 @@ export interface IncomingCallRequest {
   userDisplayName?: string;
   sipCallId?: string;
   defaultCountryCode?: string;
+  explicitConsent?: boolean;
+  screenerProtocol?: ScreenerProtocolMode;
 }
 
 export interface AppendTranscriptRequest {
@@ -108,11 +175,15 @@ export interface QuantPimCallEvent {
   type:
     | 'quant.pim.call.direct_ring'
     | 'quant.pim.call.auto_blocked'
+    | 'quant.pim.call.blocked_spam'
     | 'quant.pim.call.ai_screening_started'
+    | 'quant.pim.call.live_transcript'
     | 'quant.pim.call.transcript_turn'
     | 'quant.pim.call.ai_polite_decline'
     | 'quant.pim.call.user_takeover'
-    | 'quant.pim.call.voicemail_summary';
+    | 'quant.pim.call.user_barge_in'
+    | 'quant.pim.call.voicemail_summary'
+    | 'quant.pim.call.voicemail_saved';
   time: string;
   ownerUserId: string;
   callId: string;
@@ -266,45 +337,134 @@ function buildOneLineHandoffSummary(session: CallSession): string {
     ? `[${intentTag}] ${who}: "${compactSnippet}"`
     : `[${intentTag}] ${who} waiting on line (${session.callerId.verdict})`;
 
-  // Guarantee strict single-line handoff banner
   return summary.replace(/[\r\n]+/g, ' ').trim();
 }
 
 export interface AiCallScreenerOptions {
   sipTrunkId?: string;
+  quantiAiEndpoint?: string;
   onEvent?: (event: QuantPimCallEvent) => void;
+  store?: PimSqliteStore;
+  stateMachine?: ScreenerProtocolMode;
+  requireExplicitConsent?: boolean;
 }
+
+const TERMINAL_STATES = new Set<CallSessionState>([
+  'AUTO_BLOCKED',
+  'AI_POLITE_DECLINE',
+  'BLOCKED_SPAM',
+  'VOICEMAIL_SAVED',
+  'VOICEMAIL_SUMMARY',
+]);
 
 /**
  * Truecaller-Killer Live AI Call Screener Engine (ADR-004).
- * Orchestrates LiveKit SIP + LiveKit Agents + Pipecat real-time call screening,
- * crowdsourced scam auto-blocking, telemarketer auto-hangup, and 1-tap seamless
- * human barge-in handoff.
+ * Orchestrates LiveKit SIP (Apache-2.0) + LiveKit Agents (Apache-2.0) + Pipecat (BSD-2-Clause)
+ * real-time call screening, explicit consent enforcement, crowdsourced + personal blocklist
+ * spam auto-blocking, live transcript streaming, 1-tap USER_BARGE_IN, and durable SQLite WAL persistence.
  */
 export class AiCallScreenerEngine {
   public readonly callerIdGraph: CallerIdGraph;
   private readonly sessions = new Map<string, CallSession>();
+  private readonly consents = new Map<string, ScreenerConsentRecord>();
+  private readonly voicemails = new Map<string, VoicemailRecord>();
   private readonly events: QuantPimCallEvent[] = [];
   private readonly sipTrunkId: string;
+  private readonly quantiAiEndpoint: string;
+  private readonly defaultProtocolMode: ScreenerProtocolMode;
+  private readonly requireExplicitConsent: boolean;
+  private readonly store?: PimSqliteStore;
   private readonly onEvent?: (event: QuantPimCallEvent) => void;
 
   constructor(callerIdGraph?: CallerIdGraph, options: AiCallScreenerOptions = {}) {
-    this.callerIdGraph = callerIdGraph ?? new CallerIdGraph();
+    this.callerIdGraph = callerIdGraph ?? new CallerIdGraph({ store: options.store });
     this.sipTrunkId = options.sipTrunkId ?? 'lk_sip_trunk_quant_in_01';
+    this.quantiAiEndpoint = options.quantiAiEndpoint ?? 'https://ai.quantrinity.in/v1';
+    this.defaultProtocolMode = options.stateMachine ?? 'v1';
+    this.requireExplicitConsent = options.requireExplicitConsent ?? false;
+    this.store = options.store;
     this.onEvent = options.onEvent;
+
+    if (this.store) {
+      for (const s of this.store.listCallSessions<CallSession>()) {
+        this.sessions.set(s.callId, s);
+      }
+      for (const vm of this.store.listVoicemails<VoicemailRecord>()) {
+        this.voicemails.set(vm.voicemailId, vm);
+      }
+    }
+  }
+
+  public setScreenerConsent(
+    ownerUserId: string,
+    input: {
+      explicitConsent: boolean;
+      disclosureAcknowledged?: boolean;
+      recordingRetentionDays?: number;
+      consentVersion?: string;
+    },
+  ): ScreenerConsentRecord {
+    if (!ownerUserId?.trim()) {
+      throw new CallScreenerError('INVALID_REQUEST', 'ownerUserId is required', 400);
+    }
+    const now = new Date().toISOString();
+    const existing = this.getScreenerConsent(ownerUserId);
+    const record: ScreenerConsentRecord = {
+      ownerUserId,
+      explicitConsent: input.explicitConsent,
+      disclosureAcknowledged: input.disclosureAcknowledged ?? input.explicitConsent,
+      recordingRetentionDays: input.recordingRetentionDays ?? existing?.recordingRetentionDays ?? 30,
+      consentVersion: input.consentVersion ?? 'v2',
+      consentedAt: existing?.consentedAt ?? now,
+      updatedAt: now,
+    };
+    this.consents.set(ownerUserId, record);
+    this.store?.upsertScreenerConsent(record);
+    return structuredClone(record);
+  }
+
+  public getScreenerConsent(ownerUserId: string): ScreenerConsentRecord | undefined {
+    const cached = this.consents.get(ownerUserId);
+    if (cached) return structuredClone(cached);
+    if (this.store) {
+      const fromDb = this.store.getScreenerConsent(ownerUserId);
+      if (fromDb) {
+        this.consents.set(ownerUserId, fromDb);
+        return structuredClone(fromDb);
+      }
+    }
+    return undefined;
+  }
+
+  private resolveExplicitConsent(request: IncomingCallRequest): {
+    granted: boolean;
+    timestamp?: string;
+  } {
+    if (request.explicitConsent === true) {
+      return { granted: true, timestamp: new Date().toISOString() };
+    }
+    if (request.explicitConsent === false) {
+      return { granted: false };
+    }
+    const stored = this.getScreenerConsent(request.ownerUserId);
+    if (stored?.explicitConsent) {
+      return { granted: true, timestamp: stored.updatedAt };
+    }
+    return { granted: !this.requireExplicitConsent };
   }
 
   /**
    * Handles an incoming PSTN/SIP call:
-   * - Saved VIP/trusted contacts -> DIRECT_RING
-   * - Confirmed scams -> AUTO_BLOCKED (SIP 603 Decline)
-   * - Unknown / suspect spam / unverified callers -> AI_SCREENING via LiveKit SIP room
+   * - Saved VIP/trusted contacts or user allowlist -> DIRECT_RING
+   * - Confirmed scams or user blocklist -> BLOCKED_SPAM (v2) / AUTO_BLOCKED (v1) (SIP 603)
+   * - Unknown / suspect spam -> enforces explicitConsent, then answers via AI_SCREENING
    */
   public handleIncomingCall(request: IncomingCallRequest): CallSession {
     if (!request.ownerUserId?.trim()) {
       throw new CallScreenerError('INVALID_REQUEST', 'ownerUserId is required', 400);
     }
 
+    const protocolMode = request.screenerProtocol ?? this.defaultProtocolMode;
     const fromPhone = normalizeE164(request.fromPhone, request.defaultCountryCode);
     const toPhone = normalizeE164(request.toPhone, request.defaultCountryCode);
     const lookup = this.callerIdGraph.lookup(fromPhone, request.ownerUserId);
@@ -314,6 +474,35 @@ export class AiCallScreenerEngine {
     const roomName = `quant-screen-${callId}`;
     const userDisplayName = request.userDisplayName?.trim() || 'the Quant user';
     const now = new Date().toISOString();
+    const consent = this.resolveExplicitConsent(request);
+    const aiDisclosureText = `Hi, you've reached ${userDisplayName}'s Quanty AI assistant. This call is being screened to verify your name and reason for calling.`;
+
+    const liveKitSipContract: LiveKitSipContract = {
+      provider: 'livekit-sip',
+      license: 'Apache-2.0',
+      sipTrunkId: this.sipTrunkId,
+      sipCallId,
+      roomName,
+      participantIdentity: `sip-${fromPhone.replace(/\+/g, '')}`,
+      audioCodec: 'opus',
+      bargeInMode: 'mute_agent_unmute_user',
+      maxHandoffLatencyMs: 250,
+    };
+
+    const pipecatPipelineContract: PipecatPipelineContract = {
+      provider: 'pipecat',
+      license: 'BSD-2-Clause',
+      pipelineId: `pipecat-${callId}`,
+      transport: 'livekit-webrtc',
+      sttEngine: 'quanti-crust-stt',
+      llmTier: 'crust',
+      llmEndpoint: this.quantiAiEndpoint,
+      ttsEngine: 'quanti-voice-tts',
+      vadEnabled: true,
+      interruptionHandling: 'immediate-barge-in',
+      disclosureDelivered: false,
+      status: 'IDLE',
+    };
 
     const session: CallSession = {
       callId,
@@ -324,11 +513,17 @@ export class AiCallScreenerEngine {
       fromPhoneHash: lookup.phoneHash,
       toPhone,
       roomName,
+      protocolMode,
       state: 'RINGING',
+      explicitConsent: consent.granted,
+      consentTimestamp: consent.timestamp,
+      aiDisclosureText,
       callerId: lookup,
       detectedIntent: 'UNDETERMINED',
       intentConfidence: 0,
       inferredCallerName: lookup.displayName,
+      liveKitSipContract,
+      pipecatPipelineContract,
       latestDirective: {
         action: 'SIP_RING_USER',
         roomName,
@@ -348,8 +543,7 @@ export class AiCallScreenerEngine {
       updatedAt: now,
     };
 
-    // Route according to ADR-004 policy
-    if (lookup.verdict === 'TRUSTED_CONTACT') {
+    if (lookup.verdict === 'TRUSTED_CONTACT' || lookup.verdict === 'USER_ALLOWED') {
       session.latestDirective = {
         action: 'SIP_RING_USER',
         roomName,
@@ -360,15 +554,17 @@ export class AiCallScreenerEngine {
       this.transition(
         session,
         'DIRECT_RING',
-        `Bypassing AI screener for saved ${lookup.isVip ? 'VIP' : 'trusted'} contact ${lookup.displayName ?? fromPhone}`,
+        `Bypassing AI screener for ${lookup.verdict} (${lookup.displayName ?? fromPhone})`,
       );
       this.emitEvent(session, 'quant.pim.call.direct_ring', {
         displayName: lookup.displayName,
         isVip: lookup.isVip,
+        verdict: lookup.verdict,
       });
-    } else if (lookup.verdict === 'CONFIRMED_SCAM') {
+    } else if (lookup.verdict === 'CONFIRMED_SCAM' || lookup.verdict === 'USER_BLOCKED') {
       session.detectedIntent = 'SCAM';
       session.intentConfidence = Math.max(0.95, lookup.scamConfidence);
+      session.pipecatPipelineContract.status = 'TERMINATED';
       session.latestDirective = {
         action: 'SIP_REJECT',
         roomName,
@@ -377,16 +573,33 @@ export class AiCallScreenerEngine {
         sipStatusCode: 603,
         sipTrunkId: this.sipTrunkId,
       };
+      const blockState: CallSessionState = protocolMode === 'v2' ? 'BLOCKED_SPAM' : 'AUTO_BLOCKED';
       this.transition(
         session,
-        'AUTO_BLOCKED',
-        `Auto-blocked confirmed scammer (score=${lookup.spamScore}, reporters=${lookup.uniqueReporterCount})`,
+        blockState,
+        `Blocked caller (${lookup.verdict}, score=${lookup.spamScore}, reporters=${lookup.uniqueReporterCount})`,
       );
-      this.emitEvent(session, 'quant.pim.call.auto_blocked', {
-        spamScore: lookup.spamScore,
-        phoneHash: lookup.phoneHash,
-      });
+      this.emitEvent(
+        session,
+        protocolMode === 'v2' ? 'quant.pim.call.blocked_spam' : 'quant.pim.call.auto_blocked',
+        {
+          spamScore: lookup.spamScore,
+          phoneHash: lookup.phoneHash,
+          verdict: lookup.verdict,
+        },
+      );
     } else {
+      // AI Call Screening requires explicit consent when enforced
+      if (!consent.granted) {
+        throw new CallScreenerError(
+          'EXPLICIT_CONSENT_REQUIRED',
+          `Explicit consent is required before AI Call Screener can answer calls for '${request.ownerUserId}'`,
+          403,
+        );
+      }
+
+      session.pipecatPipelineContract.status = 'SCREENING';
+      session.pipecatPipelineContract.disclosureDelivered = true;
       session.latestDirective = {
         action: 'JOIN_SCREENING_ROOM',
         roomName,
@@ -401,10 +614,15 @@ export class AiCallScreenerEngine {
         `Answered first by Quanty AI via LiveKit SIP room '${roomName}' (${lookup.verdict})`,
       );
 
+      const greetingText =
+        protocolMode === 'v2'
+          ? `${aiDisclosureText} May I ask who is calling and what this is regarding?`
+          : `Hi, you've reached ${userDisplayName}'s Quanty assistant. May I ask who is calling and what this is regarding?`;
+
       const greeting: TranscriptTurn = {
         turnId: `trn_${randomUUID().replace(/-/g, '').slice(0, 10)}`,
         speaker: 'QUANTY_AI',
-        text: `Hi, you've reached ${userDisplayName}'s Quanty assistant. May I ask who is calling and what this is regarding?`,
+        text: greetingText,
         timestamp: new Date().toISOString(),
       };
       session.transcript.push(greeting);
@@ -414,17 +632,18 @@ export class AiCallScreenerEngine {
         roomName,
         verdict: lookup.verdict,
         spamScore: lookup.spamScore,
+        explicitConsent: session.explicitConsent,
       });
     }
 
-    this.sessions.set(callId, session);
+    this.persistSession(session);
     return structuredClone(session);
   }
 
   /**
    * Streams a live speech turn into the call transcript.
-   * Classifies caller intent deterministically and auto-declines detected
-   * TELEMARKETER or SCAM calls politely without ringing the user.
+   * In v2 mode, transitions `AI_SCREENING -> LIVE_TRANSCRIPT` on caller speech.
+   * Classifies caller intent deterministically and auto-declines/blocks detected TELEMARKETER or SCAM calls.
    */
   public appendTranscriptTurn(
     callId: string,
@@ -438,7 +657,7 @@ export class AiCallScreenerEngine {
     if (!session) {
       throw new CallScreenerError('CALL_NOT_FOUND', `Call session '${callId}' not found`, 404);
     }
-    if (session.state === 'AUTO_BLOCKED' || session.state === 'AI_POLITE_DECLINE') {
+    if (TERMINAL_STATES.has(session.state)) {
       throw new CallScreenerError(
         'CALL_ALREADY_TERMINATED',
         `Cannot append transcript to terminated call '${callId}' in state '${session.state}'`,
@@ -459,6 +678,18 @@ export class AiCallScreenerEngine {
 
     session.transcript.push(turn);
     session.updatedAt = timestamp;
+
+    if (session.protocolMode === 'v2' && session.state === 'AI_SCREENING') {
+      this.transition(
+        session,
+        'LIVE_TRANSCRIPT',
+        'Streaming live STT transcript from Pipecat pipeline',
+      );
+      this.emitEvent(session, 'quant.pim.call.live_transcript', {
+        roomName: session.roomName,
+        pipelineId: session.pipecatPipelineContract.pipelineId,
+      });
+    }
 
     let autoDeclined = false;
 
@@ -488,8 +719,9 @@ export class AiCallScreenerEngine {
         confidence,
       });
 
-      // Auto-polite-hangup if Quanty AI is screening and caller is a TELEMARKETER or SCAM
-      if (session.state === 'AI_SCREENING' && (intent === 'TELEMARKETER' || intent === 'SCAM')) {
+      const screeningActive =
+        session.state === 'AI_SCREENING' || session.state === 'LIVE_TRANSCRIPT';
+      if (screeningActive && (intent === 'TELEMARKETER' || intent === 'SCAM')) {
         autoDeclined = true;
         const declineScript =
           intent === 'SCAM'
@@ -503,6 +735,7 @@ export class AiCallScreenerEngine {
           timestamp: new Date().toISOString(),
         });
 
+        session.pipecatPipelineContract.status = 'TERMINATED';
         session.latestDirective = {
           action: 'PLAY_DECLINE_AND_HANGUP',
           roomName: session.roomName,
@@ -512,17 +745,25 @@ export class AiCallScreenerEngine {
           hangupAfterPlayback: true,
         };
 
+        const declineState: CallSessionState =
+          session.protocolMode === 'v2' ? 'BLOCKED_SPAM' : 'AI_POLITE_DECLINE';
         this.transition(
           session,
-          'AI_POLITE_DECLINE',
-          `Auto-declined live ${intent} call (confidence=${confidence})`,
+          declineState,
+          `Auto-blocked live ${intent} call (confidence=${confidence})`,
         );
 
-        this.emitEvent(session, 'quant.pim.call.ai_polite_decline', {
-          intent,
-          confidence,
-          roomName: session.roomName,
-        });
+        this.emitEvent(
+          session,
+          session.protocolMode === 'v2'
+            ? 'quant.pim.call.blocked_spam'
+            : 'quant.pim.call.ai_polite_decline',
+          {
+            intent,
+            confidence,
+            roomName: session.roomName,
+          },
+        );
       }
     } else {
       this.emitEvent(session, 'quant.pim.call.transcript_turn', {
@@ -531,6 +772,7 @@ export class AiCallScreenerEngine {
       });
     }
 
+    this.persistSession(session);
     return {
       call: structuredClone(session),
       turn: structuredClone(turn),
@@ -540,11 +782,23 @@ export class AiCallScreenerEngine {
 
   /**
    * 1-Tap Seamless User Barge-In ("Take Over Call"):
-   * Immediately transitions session to USER_TAKEOVER, emits LiveKit SIP
-   * control directive { muteAgent: true, unmuteUserTrack: true, roomName },
-   * and returns a crisp 1-line AI handoff summary.
+   * In v2 mode transitions to `USER_BARGE_IN`; in v1 mode preserves `USER_TAKEOVER`.
    */
+  public bargeInCall(callId: string): TakeOverCallResult {
+    return this.executeTakeOver(callId, 'USER_BARGE_IN');
+  }
+
   public takeOverCall(callId: string): TakeOverCallResult {
+    const session = this.sessions.get(callId);
+    const targetState: CallSessionState =
+      session?.protocolMode === 'v2' ? 'USER_BARGE_IN' : 'USER_TAKEOVER';
+    return this.executeTakeOver(callId, targetState);
+  }
+
+  private executeTakeOver(
+    callId: string,
+    targetState: 'USER_BARGE_IN' | 'USER_TAKEOVER',
+  ): TakeOverCallResult {
     const session = this.sessions.get(callId);
     if (!session) {
       throw new CallScreenerError('CALL_NOT_FOUND', `Call session '${callId}' not found`, 404);
@@ -552,6 +806,7 @@ export class AiCallScreenerEngine {
 
     if (
       session.state !== 'AI_SCREENING' &&
+      session.state !== 'LIVE_TRANSCRIPT' &&
       session.state !== 'RINGING' &&
       session.state !== 'DIRECT_RING'
     ) {
@@ -573,19 +828,27 @@ export class AiCallScreenerEngine {
 
     session.handoffSummary = handoffSummary;
     session.latestDirective = liveKitDirective;
+    session.pipecatPipelineContract.status = 'HANDED_OFF_BARGE_IN';
 
     this.transition(
       session,
-      'USER_TAKEOVER',
+      targetState,
       `User tapped 1-tap barge-in; Quanty AI muted and user audio track unmuted in '${session.roomName}'`,
     );
 
-    this.emitEvent(session, 'quant.pim.call.user_takeover', {
-      roomName: session.roomName,
-      handoffSummary,
-      detectedIntent: session.detectedIntent,
-    });
+    this.emitEvent(
+      session,
+      targetState === 'USER_BARGE_IN'
+        ? 'quant.pim.call.user_barge_in'
+        : 'quant.pim.call.user_takeover',
+      {
+        roomName: session.roomName,
+        handoffSummary,
+        detectedIntent: session.detectedIntent,
+      },
+    );
 
+    this.persistSession(session);
     return {
       call: structuredClone(session),
       liveKitDirective: structuredClone(liveKitDirective),
@@ -594,24 +857,108 @@ export class AiCallScreenerEngine {
   }
 
   /**
-   * Transitions an unanswered AI-screened call into a concise AI voicemail summary.
+   * Manually blocks an active screened call as spam and optionally submits a spam report.
    */
-  public completeAsVoicemail(callId: string): CallSession {
+  public blockAsSpam(callId: string, reason = 'Blocked by user during screening'): CallSession {
     const session = this.sessions.get(callId);
     if (!session) {
       throw new CallScreenerError('CALL_NOT_FOUND', `Call session '${callId}' not found`, 404);
     }
-    if (session.state !== 'AI_SCREENING') {
+    if (TERMINAL_STATES.has(session.state)) {
+      throw new CallScreenerError(
+        'CALL_ALREADY_TERMINATED',
+        `Call '${callId}' is already terminated in state '${session.state}'`,
+        409,
+      );
+    }
+
+    session.pipecatPipelineContract.status = 'TERMINATED';
+    session.latestDirective = {
+      action: 'PLAY_DECLINE_AND_HANGUP',
+      roomName: session.roomName,
+      muteAgent: false,
+      unmuteUserTrack: false,
+      declineScript: 'This number has been blocked. Goodbye.',
+      hangupAfterPlayback: true,
+    };
+
+    this.callerIdGraph.blockNumber({
+      ownerUserId: session.ownerUserId,
+      phone: session.fromPhone,
+      reason,
+    });
+
+    this.transition(session, 'BLOCKED_SPAM', reason);
+    this.emitEvent(session, 'quant.pim.call.blocked_spam', {
+      roomName: session.roomName,
+      phoneHash: session.fromPhoneHash,
+      reason,
+    });
+    this.persistSession(session);
+    return structuredClone(session);
+  }
+
+  /**
+   * Transitions an unanswered AI-screened call into a concise AI voicemail summary and persists it.
+   */
+  public saveVoicemail(
+    callId: string,
+    options?: { audioObjectKey?: string; durationSeconds?: number },
+  ): CallSession {
+    return this.finalizeVoicemail(callId, 'VOICEMAIL_SAVED', options);
+  }
+
+  public completeAsVoicemail(callId: string): CallSession {
+    const session = this.sessions.get(callId);
+    const targetState =
+      session?.protocolMode === 'v2' ? 'VOICEMAIL_SAVED' : 'VOICEMAIL_SUMMARY';
+    return this.finalizeVoicemail(callId, targetState);
+  }
+
+  private finalizeVoicemail(
+    callId: string,
+    targetState: 'VOICEMAIL_SAVED' | 'VOICEMAIL_SUMMARY',
+    options?: { audioObjectKey?: string; durationSeconds?: number },
+  ): CallSession {
+    const session = this.sessions.get(callId);
+    if (!session) {
+      throw new CallScreenerError('CALL_NOT_FOUND', `Call session '${callId}' not found`, 404);
+    }
+    if (session.state !== 'AI_SCREENING' && session.state !== 'LIVE_TRANSCRIPT') {
       throw new CallScreenerError(
         'INVALID_STATE',
-        `Call '${callId}' must be in AI_SCREENING to finalize voicemail (current: ${session.state})`,
+        `Call '${callId}' must be in AI_SCREENING or LIVE_TRANSCRIPT to finalize voicemail (current: ${session.state})`,
         409,
       );
     }
 
     const summary = buildOneLineHandoffSummary(session);
+    const createdAt = new Date().toISOString();
+    const consent = this.getScreenerConsent(session.ownerUserId);
+    const retentionDays = consent?.recordingRetentionDays ?? 30;
+    const expiresAt = new Date(Date.now() + retentionDays * 86_400_000).toISOString();
+
+    const voicemail: VoicemailRecord = {
+      voicemailId: `vm_${randomUUID().replace(/-/g, '').slice(0, 14)}`,
+      callId: session.callId,
+      ownerUserId: session.ownerUserId,
+      fromPhone: session.fromPhone,
+      fromPhoneHash: session.fromPhoneHash,
+      summary,
+      transcriptText: session.transcript
+        .filter((t) => t.speaker === 'CALLER')
+        .map((t) => t.text)
+        .join(' '),
+      durationSeconds: options?.durationSeconds ?? Math.max(5, session.transcript.length * 4),
+      audioObjectKey: options?.audioObjectKey,
+      expiresAt,
+      createdAt,
+    };
+
     session.voicemailSummary = summary;
+    session.voicemail = voicemail;
     session.handoffSummary = summary;
+    session.pipecatPipelineContract.status = 'TERMINATED';
     session.latestDirective = {
       action: 'RECORD_VOICEMAIL_END',
       roomName: session.roomName,
@@ -620,8 +967,19 @@ export class AiCallScreenerEngine {
       hangupAfterPlayback: true,
     };
 
-    this.transition(session, 'VOICEMAIL_SUMMARY', 'Caller left message; AI summary archived');
-    this.emitEvent(session, 'quant.pim.call.voicemail_summary', { voicemailSummary: summary });
+    this.voicemails.set(voicemail.voicemailId, voicemail);
+    this.store?.upsertVoicemail(voicemail);
+
+    this.transition(session, targetState, 'Caller left message; AI voicemail saved');
+    this.emitEvent(
+      session,
+      targetState === 'VOICEMAIL_SAVED'
+        ? 'quant.pim.call.voicemail_saved'
+        : 'quant.pim.call.voicemail_summary',
+      { voicemailId: voicemail.voicemailId, voicemailSummary: summary },
+    );
+
+    this.persistSession(session);
     return structuredClone(session);
   }
 
@@ -640,8 +998,23 @@ export class AiCallScreenerEngine {
     return out;
   }
 
+  public listVoicemails(ownerUserId?: string): VoicemailRecord[] {
+    const out: VoicemailRecord[] = [];
+    for (const vm of this.voicemails.values()) {
+      if (!ownerUserId || vm.ownerUserId === ownerUserId) {
+        out.push(structuredClone(vm));
+      }
+    }
+    return out;
+  }
+
   public getEvents(): QuantPimCallEvent[] {
     return structuredClone(this.events);
+  }
+
+  private persistSession(session: CallSession): void {
+    this.sessions.set(session.callId, session);
+    this.store?.upsertCallSession(session);
   }
 
   private transition(session: CallSession, next: CallSessionState, reason: string): void {

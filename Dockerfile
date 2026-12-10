@@ -7,6 +7,8 @@ RUN pnpm install --frozen-lockfile
 COPY src ./src
 COPY contacts ./contacts
 COPY calendar ./calendar
+COPY services ./services
+COPY packages ./packages
 RUN pnpm run build
 
 FROM node:24-alpine AS runtime

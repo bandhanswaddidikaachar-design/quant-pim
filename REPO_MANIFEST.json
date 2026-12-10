@@ -13,12 +13,23 @@
     "callScreener": 4222
   },
   "databases": [
+    "quant_pim",
     "quant_calendar",
     "quant_contacts"
   ],
   "natsPrefix": "quant.pim",
   "mcpEndpoint": "/mcp",
   "upstreams": [
+    {
+      "repo": "tchapi/davis",
+      "license": "MIT",
+      "pattern": "sidecar"
+    },
+    {
+      "repo": "sabre-io/dav",
+      "license": "BSD-3-Clause",
+      "pattern": "sidecar"
+    },
     {
       "repo": "emersion/go-webdav",
       "license": "MIT",
